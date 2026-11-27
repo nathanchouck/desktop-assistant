@@ -30,7 +30,7 @@
 
 use std::cell::RefCell;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -76,6 +76,15 @@ const REINSTALL_MS: u32 = 5_000;
 static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 /// When a Windows key event last reached the hook (Unix ms; 0 = never).
 static LAST_WIN_KEY_MS: AtomicU64 = AtomicU64::new(0);
+/// Which Windows keys are physically down, as the hook saw them (bit 0
+/// left, bit 1 right). Windows' own key state can be wrong for a moment
+/// after a press it saw late, so the Start guard asks this instead.
+static WIN_HELD: AtomicU8 = AtomicU8::new(0);
+
+/// Whether a Windows key is physically held right now.
+pub fn win_held() -> bool {
+    WIN_HELD.load(Ordering::Relaxed) != 0
+}
 
 /// Whether the hook is installed, and seconds since it last saw the
 /// Windows key (`None` if it hasn't yet).
@@ -249,6 +258,7 @@ fn forget_lost_release() {
         let lost = st.detector.release_lost(quiet, os_win_down);
         if lost {
             st.detector.reset();
+            WIN_HELD.store(0, Ordering::Relaxed);
         }
         lost
     });
@@ -280,6 +290,12 @@ fn handle(kb: &KBDLLHOOKSTRUCT, message: u32) -> bool {
     match event {
         KeyEvent::WinDown { side, .. } | KeyEvent::WinUp { side, .. } => {
             LAST_WIN_KEY_MS.store(now_ms(), Ordering::Relaxed);
+            let bit = if side == Side::Right { 2 } else { 1 };
+            if matches!(event, KeyEvent::WinDown { .. }) {
+                WIN_HELD.fetch_or(bit, Ordering::Relaxed);
+            } else {
+                WIN_HELD.fetch_and(!bit, Ordering::Relaxed);
+            }
             // Measured after acting, so a slow answer of our own shows too.
             // SAFETY: no preconditions.
             let answered_ms = answer_delay_ms(unsafe { GetTickCount() }, kb.time);

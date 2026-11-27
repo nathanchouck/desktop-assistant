@@ -39,7 +39,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
 
 use super::flyout_win::{describe_front, front_window, modifiers_down, press_escape, windows_dir};
 use super::hook_timeout::LATE_MS;
-use super::start_guard::{Ending, Report, StartGuard, Step, Tap};
+use super::start_guard::{Ending, Front, Report, StartGuard, Step, Tap};
 use super::start_visibility as visibility;
 
 /// Hook → guard: a tap was handled. wParam: ms the hook took to answer the
@@ -97,13 +97,23 @@ fn post(message: u32, wparam: usize, lparam: isize) -> bool {
     thread != 0 && unsafe { PostThreadMessageW(thread, message, wparam, lparam) } != 0
 }
 
+/// What a tap did, for the guard.
+pub struct TapResult {
+    /// Close Start if it opens (the setting).
+    pub close_start: bool,
+    /// The launcher was on screen, so this tap closes it.
+    pub closing: bool,
+}
+
 /// What the guard does in the rest of the app.
 pub struct Callbacks {
-    /// Toggles the launcher for a tap (hand off; don't block). Returns
-    /// whether Start should be closed if it opens (the setting).
-    pub on_tap: Box<dyn Fn() -> bool + Send>,
+    /// Toggles the launcher for a tap (hand off; don't block).
+    pub on_tap: Box<dyn Fn() -> TapResult + Send>,
     /// Start was closed after a tap: put the launcher back in front.
     pub on_closed: Box<dyn Fn() + Send>,
+    /// Start opened after a tap that closed the launcher: give the focus
+    /// back to the window you came from (hand off; don't block).
+    pub on_refocus: Box<dyn Fn() + Send>,
 }
 
 struct Ctx {
@@ -257,13 +267,14 @@ fn with_ctx(f: impl FnOnce(&mut Ctx)) {
 
 impl Ctx {
     fn tapped(&mut self, release_answered_ms: u32, windows_saw_press: bool) {
-        let close = (self.callbacks.on_tap)();
+        let result = (self.callbacks.on_tap)();
         let now = Instant::now();
         let tap = Tap {
-            close,
+            close: result.close_start,
             press_answered_ms: self.last_press_ms.take(),
             release_answered_ms,
             windows_saw_press,
+            closing: result.closing,
         };
         if !self.guard.tapped(now, tap) {
             tracing::debug!("Start or Search was open before this tap; not watching it");
@@ -299,6 +310,22 @@ impl Ctx {
             self.start_hidden_at = now;
         }
         self.check();
+        // Start says it opened, but what's in front isn't a window we know
+        // as Start: after a closing tap, handing the focus back still
+        // closes it.
+        if visible && !matches!(front_window(&self.windows_dir), Front::Flyout(_)) {
+            if let Some(Step::Refocus) = self.guard.start_visible_elsewhere() {
+                self.refocus();
+            }
+        }
+    }
+
+    fn refocus(&mut self) {
+        tracing::info!(
+            "Start opened after a Windows key tap that closed the launcher; giving the focus back"
+        );
+        (self.callbacks.on_refocus)();
+        self.guard.refocused(Instant::now());
     }
 
     fn answered(&mut self, answered_ms: u32, flags: isize) {
@@ -339,6 +366,7 @@ impl Ctx {
                     self.guard.escape_pressed(now);
                 }
             }
+            Step::Refocus => self.refocus(),
             Step::Done(report) => {
                 self.stop_poll();
                 self.finished(report);

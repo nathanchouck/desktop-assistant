@@ -95,6 +95,11 @@ pub struct Tap {
     pub release_answered_ms: u32,
     /// Windows got the press anyway, so its release was replayed masked.
     pub windows_saw_press: bool,
+    /// The tap closed the launcher (it was on screen). Then nothing takes
+    /// the focus from a Start that opens anyway, so the guard hands the
+    /// focus back to the window you came from, which closes Start the way
+    /// the launcher taking the focus does after an opening tap.
+    pub closing: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +174,10 @@ pub enum Step {
     /// Start or Search is in front: press Escape, after checking once more
     /// that it still is, then call `escape_pressed`.
     PressEscape,
+    /// Start or Search opened after a tap that closed the launcher: give
+    /// the focus back to the window you came from (Start closes when it
+    /// loses the focus), then call `refocused`.
+    Refocus,
     /// The watch is over; `Some` if Start or Search opened during it.
     Done(Option<Report>),
 }
@@ -187,6 +196,8 @@ struct Watch {
     seen: Option<(Instant, Flyout)>,
     escapes: u8,
     last_escape: Option<Instant>,
+    /// The focus was handed back once (closing taps only).
+    refocused_at: Option<Instant>,
 }
 
 impl StartGuard {
@@ -218,8 +229,24 @@ impl StartGuard {
             seen: None,
             escapes: 0,
             last_escape: None,
+            refocused_at: None,
         });
         true
+    }
+
+    /// The focus went back to the window you came from (after `Refocus`).
+    pub fn refocused(&mut self, now: Instant) {
+        if let Some(w) = self.watch.as_mut() {
+            w.refocused_at = Some(now);
+        }
+    }
+
+    /// Start opened (its visibility event) but isn't a window we recognize
+    /// in front: after a closing tap, handing the focus back still closes
+    /// it, and is where the focus belongs anyway. `None` otherwise.
+    pub fn start_visible_elsewhere(&self) -> Option<Step> {
+        let w = self.watch.as_ref()?;
+        (w.tap.close && w.tap.closing && w.refocused_at.is_none()).then_some(Step::Refocus)
     }
 
     pub fn is_watching(&self) -> bool {
@@ -249,17 +276,24 @@ impl StartGuard {
             if now.saturating_duration_since(seen_at) >= CLOSE_WITHIN {
                 return self.finish(now, Ending::StayedOpen);
             }
-            let closing = w
-                .last_escape
-                .is_some_and(|t| now.saturating_duration_since(t) < RETRY_AFTER);
-            if modifiers_down || closing || w.escapes >= MAX_ESCAPES {
+            // After a closing tap nothing else takes the focus: hand it
+            // back first (no key involved, so a held modifier doesn't
+            // matter), then fall back to Escape if Start is still there.
+            if w.tap.closing && w.refocused_at.is_none() {
+                return Step::Refocus;
+            }
+            let settling = [w.last_escape, w.refocused_at]
+                .into_iter()
+                .flatten()
+                .any(|t| now.saturating_duration_since(t) < RETRY_AFTER);
+            if modifiers_down || settling || w.escapes >= MAX_ESCAPES {
                 return Step::Wait;
             }
             return Step::PressEscape;
         }
         match (front, w.seen) {
             (Front::Other, Some(_)) => {
-                let ending = if w.escapes > 0 {
+                let ending = if w.escapes > 0 || w.refocused_at.is_some() {
                     Ending::Closed
                 } else {
                     Ending::WentAway
@@ -317,6 +351,14 @@ mod tests {
             press_answered_ms: Some(20),
             release_answered_ms: 320,
             windows_saw_press: false,
+            closing: false,
+        }
+    }
+
+    fn closing_tap() -> Tap {
+        Tap {
+            closing: true,
+            ..tap(true)
         }
     }
 
@@ -505,6 +547,70 @@ mod tests {
     }
 
     #[test]
+    fn after_a_closing_tap_the_focus_goes_back_before_any_escape() {
+        let mut g = StartGuard::default();
+        let t0 = Instant::now();
+        assert!(g.tapped(t0, closing_tap()));
+        assert_eq!(g.check(t0 + ms(80), START_UP, false), Step::Refocus);
+        g.refocused(t0 + ms(80));
+        // Give it a moment to go away before trying Escape.
+        assert_eq!(g.check(t0 + ms(150), START_UP, false), Step::Wait);
+        // Gone: we closed it.
+        match g.check(t0 + ms(200), Front::Other, false) {
+            Step::Done(Some(report)) => assert_eq!(report.ending, Ending::Closed),
+            other => panic!("expected a report, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_held_modifier_doesnt_stop_the_focus_going_back() {
+        let mut g = StartGuard::default();
+        let t0 = Instant::now();
+        assert!(g.tapped(t0, closing_tap()));
+        assert_eq!(g.check(t0 + ms(80), START_UP, true), Step::Refocus);
+    }
+
+    #[test]
+    fn if_start_is_still_open_after_the_focus_went_back_escape_follows() {
+        let mut g = StartGuard::default();
+        let t0 = Instant::now();
+        assert!(g.tapped(t0, closing_tap()));
+        assert_eq!(g.check(t0 + ms(50), START_UP, false), Step::Refocus);
+        g.refocused(t0 + ms(50));
+        assert_eq!(g.check(t0 + ms(400), START_UP, false), Step::PressEscape);
+    }
+
+    #[test]
+    fn start_seen_only_by_its_visibility_event_still_gets_the_focus_back() {
+        let mut g = StartGuard::default();
+        let t0 = Instant::now();
+        assert!(g.tapped(t0, closing_tap()));
+        assert_eq!(g.start_visible_elsewhere(), Some(Step::Refocus));
+        g.refocused(t0 + ms(90));
+        assert_eq!(g.start_visible_elsewhere(), None, "once");
+        // An opening tap leaves that to the launcher taking the focus.
+        let mut g = StartGuard::default();
+        assert!(g.tapped(t0, tap(true)));
+        assert_eq!(g.start_visible_elsewhere(), None);
+        // And with closing Start turned off, nothing is done.
+        let mut g = StartGuard::default();
+        let off = Tap {
+            close: false,
+            ..closing_tap()
+        };
+        assert!(g.tapped(t0, off));
+        assert_eq!(g.start_visible_elsewhere(), None);
+    }
+
+    #[test]
+    fn an_opening_tap_still_uses_escape() {
+        let mut g = StartGuard::default();
+        let t0 = Instant::now();
+        assert!(g.tapped(t0, tap(true)));
+        assert_eq!(g.check(t0 + ms(80), START_UP, false), Step::PressEscape);
+    }
+
+    #[test]
     fn a_new_tap_starts_a_fresh_watch() {
         let t0 = Instant::now();
         let mut g = StartGuard::default();
@@ -536,6 +642,7 @@ mod tests {
                 press_answered_ms: Some(410),
                 release_answered_ms: 350,
                 windows_saw_press: true,
+                closing: false,
             },
         };
         assert_eq!(

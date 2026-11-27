@@ -8,7 +8,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    KEYEVENTF_KEYUP, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
@@ -84,12 +84,16 @@ pub fn describe_front() -> String {
 }
 
 /// Ctrl, Alt, Shift or a Windows key is held, so an Escape now would mean
-/// something else (Ctrl+Esc opens Start, Alt+Esc switches windows).
+/// something else (Ctrl+Esc opens Start, Alt+Esc switches windows). The
+/// Windows keys come from our hook: Windows' own state for them can be
+/// wrong for a moment after a press it saw late, which used to hold the
+/// Escape back for good.
 pub fn modifiers_down() -> bool {
-    [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
-        .into_iter()
-        // SAFETY: no preconditions. High bit set = down.
-        .any(|vk| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0)
+    super::win_key::win_held()
+        || [VK_CONTROL, VK_MENU, VK_SHIFT]
+            .into_iter()
+            // SAFETY: no preconditions. High bit set = down.
+            .any(|vk| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0)
 }
 
 /// One Escape for Start/Search, if it's still in front with no modifier

@@ -28,6 +28,10 @@ every action for a row, **Esc** backs out one step.
       PC has been idle for a few minutes. Each tap toggles the launcher;
       **Start never stays open**. If Start flashes, it closes within about
       0.1 s and the launcher is back in front.
+- [ ] **Closing with the Windows key:** open the launcher with a tap, then tap
+      again to close it, 20 times at different speeds. The launcher closes,
+      focus goes back to the window you were in, and Start never stays open
+      (at most a brief flash).
 - [ ] Settings → "Tap the Windows key" says "Working: saw it … ago". If Start
       was closed or a key was answered late, it counts them.
 - [ ] Win+E, Win+V, Win+Shift+S, Win+L, Win+D and Win+Tab all still work, also

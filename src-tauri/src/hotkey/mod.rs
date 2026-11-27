@@ -185,15 +185,22 @@ fn start_win_key(app: &AppHandle) -> Option<WinKey> {
 fn guard_callbacks(app: &AppHandle) -> start_guard_win::Callbacks {
     let tap_app = app.clone();
     let closed_app = app.clone();
+    let refocus_app = app.clone();
     start_guard_win::Callbacks {
         on_tap: Box::new(move || {
+            // Read before the toggle (it runs later, on the main thread).
+            let closing = window::is_shown();
             toggle_from_tap(&tap_app);
-            close_start_enabled(&tap_app)
+            start_guard_win::TapResult {
+                close_start: close_start_enabled(&tap_app),
+                closing,
+            }
         }),
         on_closed: Box::new(move || {
             let handle = closed_app.clone();
             let _ = closed_app.run_on_main_thread(move || restore_after_start(&handle));
         }),
+        on_refocus: Box::new(move || refocus_previous_window(&refocus_app)),
     }
 }
 
@@ -244,6 +251,25 @@ fn restore_after_start(app: &AppHandle) {
     } else {
         window::show(app, Instant::now());
     }
+}
+
+/// Start opened after a tap that closed the launcher: give the focus back
+/// to the window you came from, which closes Start (it closes when it
+/// loses the focus, as when the launcher takes it after an opening tap).
+#[cfg(windows)]
+fn refocus_previous_window(app: &AppHandle) {
+    let Some(state) = app.try_state::<crate::state::AppState>() else {
+        return;
+    };
+    let Some(target) = state.desktop.window() else {
+        return;
+    };
+    let shell = std::sync::Arc::clone(&state.shell);
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = shell.focus_window(target.handle).await {
+            tracing::debug!("could not give the focus back to {}: {e}", target.app);
+        }
+    });
 }
 
 #[cfg(windows)]
